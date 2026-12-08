@@ -5,7 +5,7 @@ import { QuickbooksMCPServer } from "./server/qbo-mcp-server.js";
 // import { ListInvoicesTool } from "./tools/list-invoices.tool.js";
 // import { CreateCustomerTool } from "./tools/create-customer.tool.js";
 import { CreateInvoiceTool } from "./tools/create-invoice.tool.js";
-import { RegisterTool } from "./helpers/register-tool.js";
+import { RegisterTool, toolPostureSummary } from "./helpers/register-tool.js";
 import { ReadInvoiceTool } from "./tools/read-invoice.tool.js";
 import { SearchInvoicesTool } from "./tools/search-invoices.tool.js";
 import { UpdateInvoiceTool } from "./tools/update-invoice.tool.js";
@@ -433,6 +433,10 @@ const main = async () => {
   RegisterTool(server, GetAgedPayablesTool);
   RegisterTool(server, GetVendorExpensesTool);
   RegisterTool(server, GetVendorBalanceTool);
+
+  // Resolved write posture, on STDERR (stdout carries MCP JSON-RPC). Makes a
+  // typo'd or missing QUICKBOOKS_DISABLE_* flag visible at every start.
+  console.error(`[qbo-mcp] tool posture: ${toolPostureSummary()}`);
 
   // Start receiving messages on stdin and sending messages on stdout
   const transport = new StdioServerTransport();

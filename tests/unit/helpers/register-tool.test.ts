@@ -1,7 +1,8 @@
-import { describe, it, expect, afterEach, jest } from "@jest/globals";
+import { describe, it, expect, afterEach, beforeEach, jest } from "@jest/globals";
 import {
   getCrudCategory,
   isToolDisabled,
+  toolPostureSummary,
   knownParamKeys,
   permissiveParamsSchema,
   RegisterTool,
@@ -54,24 +55,63 @@ describe("isToolDisabled", () => {
     expect(isToolDisabled("search_customers")).toBe(false);
   });
 
-  // WRITE — underscore and hyphen variants, both enabled and disabled states.
+  // FAIL-CLOSED contract (CBCC fork). A mutating category is enabled ONLY when
+  // its DISABLE flag is explicitly a recognised false value. Unset, empty, a
+  // typo, or any unrecognised value keeps the category disabled — a regenerated
+  // or mistyped .env must never silently arm create/update/delete tools.
+
+  // WRITE — underscore and hyphen variants.
   it("returns true for WRITE tool when QUICKBOOKS_DISABLE_WRITE=true",        () => { process.env["QUICKBOOKS_DISABLE_WRITE"]  = "true"; expect(isToolDisabled("create_invoice")).toBe(true); });
-  it("returns false for WRITE tool when QUICKBOOKS_DISABLE_WRITE unset",       () => expect(isToolDisabled("create_invoice")).toBe(false));
+  it("returns true for WRITE tool when QUICKBOOKS_DISABLE_WRITE unset (fail closed)", () => expect(isToolDisabled("create_invoice")).toBe(true));
+  it("returns false for WRITE tool only when QUICKBOOKS_DISABLE_WRITE=false",  () => { process.env["QUICKBOOKS_DISABLE_WRITE"]  = "false"; expect(isToolDisabled("create_invoice")).toBe(false); });
   it("returns true for hyphen WRITE tool when QUICKBOOKS_DISABLE_WRITE=true",  () => { process.env["QUICKBOOKS_DISABLE_WRITE"]  = "true"; expect(isToolDisabled("create-bill")).toBe(true); });
 
-  // UPDATE — underscore and hyphen variants, both enabled and disabled states.
+  // UPDATE — underscore and hyphen variants.
   it("returns true for UPDATE tool when QUICKBOOKS_DISABLE_UPDATE=true",       () => { process.env["QUICKBOOKS_DISABLE_UPDATE"] = "true"; expect(isToolDisabled("update_customer")).toBe(true); });
-  it("returns false for UPDATE tool when QUICKBOOKS_DISABLE_UPDATE unset",      () => expect(isToolDisabled("update_customer")).toBe(false));
+  it("returns true for UPDATE tool when QUICKBOOKS_DISABLE_UPDATE unset (fail closed)", () => expect(isToolDisabled("update_customer")).toBe(true));
+  it("returns false for UPDATE tool only when QUICKBOOKS_DISABLE_UPDATE=false", () => { process.env["QUICKBOOKS_DISABLE_UPDATE"] = "false"; expect(isToolDisabled("update_customer")).toBe(false); });
   it("returns true for hyphen UPDATE tool when QUICKBOOKS_DISABLE_UPDATE=true", () => { process.env["QUICKBOOKS_DISABLE_UPDATE"] = "true"; expect(isToolDisabled("update-vendor")).toBe(true); });
 
-  // DELETE — underscore and hyphen variants, both enabled and disabled states.
+  // DELETE — underscore and hyphen variants.
   it("returns true for DELETE tool when QUICKBOOKS_DISABLE_DELETE=true",       () => { process.env["QUICKBOOKS_DISABLE_DELETE"] = "true"; expect(isToolDisabled("delete_payment")).toBe(true); });
-  it("returns false for DELETE tool when QUICKBOOKS_DISABLE_DELETE unset",      () => expect(isToolDisabled("delete_payment")).toBe(false));
+  it("returns true for DELETE tool when QUICKBOOKS_DISABLE_DELETE unset (fail closed)", () => expect(isToolDisabled("delete_payment")).toBe(true));
+  it("returns false for DELETE tool only when QUICKBOOKS_DISABLE_DELETE=false", () => { process.env["QUICKBOOKS_DISABLE_DELETE"] = "false"; expect(isToolDisabled("delete_payment")).toBe(false); });
   it("returns true for hyphen DELETE tool when QUICKBOOKS_DISABLE_DELETE=true", () => { process.env["QUICKBOOKS_DISABLE_DELETE"] = "true"; expect(isToolDisabled("delete-bill")).toBe(true); });
 
-  // Boundary: only the exact string "true" disables a tool; other truthy-ish values must not.
-  it('returns false when env var is "false"', () => { process.env["QUICKBOOKS_DISABLE_WRITE"] = "false"; expect(isToolDisabled("create_invoice")).toBe(false); });
-  it('returns false when env var is "1"',     () => { process.env["QUICKBOOKS_DISABLE_WRITE"] = "1";     expect(isToolDisabled("create_invoice")).toBe(false); });
+  // Parsing: case-insensitive, whitespace-tolerant, common boolean spellings.
+  it.each(["TRUE", "True", " true ", "1", "yes", "YES", "on"])('treats %p as disabled', (v) => {
+    process.env["QUICKBOOKS_DISABLE_WRITE"] = v; expect(isToolDisabled("create_invoice")).toBe(true);
+  });
+  it.each(["false", "FALSE", " False ", "0", "no", "off"])('treats %p as an explicit enable', (v) => {
+    process.env["QUICKBOOKS_DISABLE_WRITE"] = v; expect(isToolDisabled("create_invoice")).toBe(false);
+  });
+  // Typos and garbage fail closed rather than open.
+  it.each(["", "ture", "flase", "disabled", "2"])('fails closed on unrecognised value %p', (v) => {
+    process.env["QUICKBOOKS_DISABLE_WRITE"] = v; expect(isToolDisabled("create_invoice")).toBe(true);
+  });
+});
+
+// ── toolPostureSummary ───────────────────────────────────────────────────────
+// One stderr line at startup so an operator can see the resolved posture.
+
+describe("toolPostureSummary", () => {
+  afterEach(() => {
+    delete process.env["QUICKBOOKS_DISABLE_WRITE"];
+    delete process.env["QUICKBOOKS_DISABLE_UPDATE"];
+    delete process.env["QUICKBOOKS_DISABLE_DELETE"];
+  });
+
+  it("reports every mutating category disabled when nothing is set", () => {
+    expect(toolPostureSummary()).toBe("read-only (create: disabled, update: disabled, delete: disabled)");
+  });
+
+  it("names enabled categories and flags unrecognised values", () => {
+    process.env["QUICKBOOKS_DISABLE_WRITE"] = "false";
+    process.env["QUICKBOOKS_DISABLE_UPDATE"] = "ture";
+    expect(toolPostureSummary()).toBe(
+      'WRITES ENABLED (create: ENABLED, update: disabled [unrecognised QUICKBOOKS_DISABLE_UPDATE="ture" treated as disabled], delete: disabled)'
+    );
+  });
 });
 
 // ── RegisterTool ─────────────────────────────────────────────────────────────
@@ -155,6 +195,11 @@ describe("RegisterTool", () => {
 // during validation and the caller is never told. These cover both halves of
 // the fix: naming the parameter, and still not forwarding it to QuickBooks.
 describe("unsupported parameter reporting", () => {
+  // These tests exercise parameter reporting on a create_ tool, which is
+  // disabled unless explicitly enabled (fail-closed write posture).
+  beforeEach(() => { process.env["QUICKBOOKS_DISABLE_WRITE"] = "false"; });
+  afterEach(() => { delete process.env["QUICKBOOKS_DISABLE_WRITE"]; });
+
   const runRegistered = async (toolName: string, schema: any, params: any) => {
     const seen: any[] = [];
     const handler = jest.fn(async (args: any) => {
