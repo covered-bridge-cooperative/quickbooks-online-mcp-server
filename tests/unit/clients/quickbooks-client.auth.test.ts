@@ -14,12 +14,12 @@
  *    Intuit rejects both the exchange (mismatched redirect_uri) and, for
  *    production apps, the authorize request itself if it's a bare localhost
  *    URL.
- * 3. Production must be able to run the interactive flow at all. A production
- *    client with no tokens is the `npm run auth` cutover case: the flow has to
- *    start (with the publicly registered HTTPS redirect) instead of failing
- *    fast, while a production client whose STORED refresh token is genuinely
- *    dead must still surface the actionable re-auth error rather than opening
- *    a browser window inside a host-spawned stdio subprocess.
+ * 3. Production must be able to run the interactive flow at all — but only
+ *    from `npm run auth`, which opts in via enableInteractiveAuth(). There the
+ *    flow has to start (with the publicly registered HTTPS redirect), while a
+ *    production client whose STORED refresh token is genuinely dead must
+ *    still surface the actionable re-auth error rather than opening a browser
+ *    window inside a host-spawned stdio subprocess.
  */
 import { jest } from '@jest/globals';
 
@@ -229,13 +229,16 @@ describe('QuickbooksClient production authentication', () => {
   // case. Before this behaviour existed, startOAuthFlow() threw immediately
   // for production (upstream #104, reported as #145), so no production
   // handshake could complete even with a publicly registered HTTPS redirect.
-  it('starts the interactive OAuth flow in production when no tokens are stored', async () => {
+  // Only the `npm run auth` path may start it: a host-spawned server fails fast
+  // instead (see quickbooks-client.hardening.test.ts).
+  it('starts the interactive OAuth flow in production when no tokens are stored and `npm run auth` opted in', async () => {
     const prodClient = new QuickbooksClient({
       clientId: process.env.QUICKBOOKS_CLIENT_ID as string,
       clientSecret: process.env.QUICKBOOKS_CLIENT_SECRET as string,
       environment: 'production',
       redirectUri: PROD_REDIRECT,
     });
+    prodClient.enableInteractiveAuth();
 
     callbackHandler = undefined;
     const before = oauthInstances.length;
@@ -278,5 +281,6 @@ describe('QuickbooksClient production authentication', () => {
     );
 
     await expect(prodClient.authenticate()).rejects.toThrow(/Re-authorize this company/);
+    refreshDispatch.mockReset();
   }, 15000);
 });

@@ -2,6 +2,7 @@ import dotenv from "dotenv";
 import QuickBooks from "node-quickbooks";
 import OAuthClient from "intuit-oauth";
 import http from 'http';
+import net from 'net';
 import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
@@ -82,6 +83,23 @@ export class QuickbooksClient {
   // Refresh 5 minutes before actual expiry to avoid edge cases
   private static readonly TOKEN_REFRESH_BUFFER_MS = 5 * 60 * 1000;
 
+  // Upper bound on how long the interactive OAuth flow waits for the browser
+  // callback before releasing the port and failing. Mutable for tests.
+  static OAUTH_FLOW_TIMEOUT_MS = 10 * 60 * 1000;
+
+  // Upper bound on a single token-refresh call. intuit-oauth/axios set no
+  // timeout, so a black-holed connection would otherwise hang the tool call
+  // forever. A timeout is classified as TRANSIENT (token kept, retryable).
+  static REFRESH_TIMEOUT_MS = 30 * 1000;
+
+  // Whether this process may start the interactive browser login. Defaults to
+  // upstream behaviour in sandbox (true) but is OFF in production: a
+  // host-spawned stdio server (Hermes, Claude Code) has nobody watching for a
+  // browser, and starting the flow there binds a port, may pop a browser on
+  // the desktop, and parks every subsequent tool call. `npm run auth` opts in
+  // explicitly via enableInteractiveAuth().
+  private interactiveAuth: boolean;
+
   // Shared in-flight refresh promise so that concurrent callers all await the
   // same network request rather than racing to use (and rotate) the refresh
   // token simultaneously.
@@ -99,6 +117,7 @@ export class QuickbooksClient {
     realmId?: string;
     environment: string;
     redirectUri: string;
+    interactiveAuth?: boolean;
   }) {
     this.clientId = config.clientId;
     this.clientSecret = config.clientSecret;
@@ -106,12 +125,19 @@ export class QuickbooksClient {
     this.realmId = config.realmId;
     this.environment = config.environment;
     this.redirectUri = config.redirectUri;
+    this.interactiveAuth = config.interactiveAuth ?? this.environment !== 'production';
     this.oauthClient = new OAuthClient({
       clientId: this.clientId,
       clientSecret: this.clientSecret,
       environment: this.environment,
       redirectUri: this.redirectUri,
     });
+  }
+
+  // Called by `npm run auth` (src/auth-server.ts) — the one place a human is
+  // present to complete the browser login, in either environment.
+  enableInteractiveAuth(): void {
+    this.interactiveAuth = true;
   }
 
   private isTokenExpiredOrExpiringSoon(): boolean {
@@ -210,7 +236,39 @@ export class QuickbooksClient {
       if (m) status = Number(m[1]);
     }
 
-    return status === 400 || status === 401;
+    // HTTP 400 is Intuit's invalid_grant (dead/revoked/rotated-out refresh
+    // token). HTTP 401 is invalid_client — the APP's credentials were rejected,
+    // which says nothing about the refresh token; see isClientCredentialError.
+    return status === 400;
+  }
+
+  // HTTP 401 / invalid_client from the token endpoint: the client ID/secret
+  // are wrong for this environment (rotated or mistyped secret, sandbox keys
+  // used against production, ...). Re-authorizing cannot fix that, and the
+  // refresh token must NOT be discarded — it was never evaluated.
+  private isClientCredentialError(error: unknown): boolean {
+    let cur: unknown = error;
+    for (let depth = 0; depth < 4 && cur != null; depth++) {
+      const asObj = cur && typeof cur === "object" ? (cur as Record<string, unknown>) : null;
+      const fields = `${String(asObj?.error ?? "")} ${String(asObj?.error_description ?? "")}`.toLowerCase();
+      const message = (cur instanceof Error ? cur.message : String(cur ?? "")).toLowerCase();
+      if (fields.includes("invalid_client") || message.includes("invalid_client")) return true;
+      if (/status code 401\b/.test(message)) return true;
+      const ar = asObj?.authResponse as { status?: unknown } | undefined;
+      if (typeof ar?.status === "number" && ar.status === 401) return true;
+      if (typeof asObj?.status === "number" && asObj.status === 401) return true;
+      cur = (cur as { cause?: unknown }).cause;
+    }
+    return false;
+  }
+
+  private clientCredentialError(cause?: string): Error {
+    const msg =
+      `Intuit rejected this app's client credentials (HTTP 401 / invalid_client) while refreshing ` +
+      `the QuickBooks token. Check that QUICKBOOKS_CLIENT_ID and QUICKBOOKS_CLIENT_SECRET are the ` +
+      `${this.environment} keys for this app and have not been rotated in the Intuit developer ` +
+      `portal. Do NOT re-authorize: the stored refresh token was not rejected and has been kept.`;
+    return new Error(cause ? `${msg} (cause: ${cause})` : msg);
   }
 
   // Single refresh network call. Returns the widened token object — the
@@ -222,13 +280,26 @@ export class QuickbooksClient {
     refresh_token?: string;
     x_refresh_token_expires_in?: number;
   }> {
-    const authResponse = await this.oauthClient.refreshUsingToken(refreshToken);
-    return authResponse.token as unknown as {
-      access_token: string;
-      expires_in?: number;
-      refresh_token?: string;
-      x_refresh_token_expires_in?: number;
-    };
+    const ms = QuickbooksClient.REFRESH_TIMEOUT_MS;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new Promise<never>((_, reject) => {
+      timer = setTimeout(
+        () => reject(new Error(`QuickBooks token refresh timed out after ${ms} ms (network or Intuit outage)`)),
+        ms
+      );
+      timer.unref?.();
+    });
+    try {
+      const authResponse = await Promise.race([this.oauthClient.refreshUsingToken(refreshToken), timeout]);
+      return authResponse.token as unknown as {
+        access_token: string;
+        expires_in?: number;
+        refresh_token?: string;
+        x_refresh_token_expires_in?: number;
+      };
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   // The actionable error surfaced when a production server's refresh token is
@@ -240,30 +311,73 @@ export class QuickbooksClient {
     const msg =
       'QuickBooks authorization is invalid or expired and cannot be renewed automatically in ' +
       'production. Re-authorize this company using a public HTTPS redirect (see the "Production ' +
-      'Setup" section of the README), then restart the server. Note: an HTTP 401 from the token ' +
-      'endpoint usually means invalid_client — verify QUICKBOOKS_CLIENT_ID and ' +
-      'QUICKBOOKS_CLIENT_SECRET before re-authorizing.';
+      'Setup" section of the README), then restart the server.';
     return new Error(cause ? `${msg} (cause: ${cause})` : msg);
   }
 
+  // The actionable error for a server that has never been connected (no stored
+  // refresh token and/or realm ID) and may not start the browser login itself
+  // — i.e. a host-spawned production server.
+  private notConnectedError(): Error {
+    const missing = [
+      !this.refreshToken ? 'QUICKBOOKS_REFRESH_TOKEN' : undefined,
+      !this.realmId ? 'QUICKBOOKS_REALM_ID' : undefined,
+    ].filter(Boolean).join(' and ');
+    return new Error(
+      `QuickBooks is not connected yet: no stored ${missing}. This server does not open a ` +
+      `browser login from inside an MCP client in ${this.environment}. Run \`npm run auth\` in the ` +
+      `server directory (with QUICKBOOKS_REDIRECT_URI set to the redirect registered for this ` +
+      `app${this.environment === 'production' ? ' — a public HTTPS URL' : ''}), then restart the MCP client.`
+    );
+  }
+
+  // Intuit rejects production redirect URIs that are not HTTPS or that use
+  // localhost / an IP address. Check up front so the operator gets an
+  // actionable message instead of Intuit's opaque error page after the browser
+  // has already opened. (Sandbox may use http://localhost.)
+  private assertUsableRedirect(): void {
+    if (this.environment !== 'production') return;
+    let problem: string | undefined;
+    try {
+      const url = new URL(this.redirectUri);
+      const host = url.hostname.replace(/^\[|\]$/g, '').toLowerCase();
+      if (url.protocol !== 'https:') problem = 'it is not HTTPS';
+      else if (host === 'localhost' || host.endsWith('.localhost')) problem = 'it points at localhost';
+      else if (net.isIP(host) !== 0) problem = 'it uses an IP address';
+    } catch {
+      problem = 'it is not a valid URL';
+    }
+    if (problem) {
+      throw new Error(
+        `QUICKBOOKS_REDIRECT_URI cannot be used for production because ${problem}. Intuit only ` +
+        `redirects production apps to a public HTTPS hostname registered on the app's Production ` +
+        `"Redirect URIs" tab (no localhost, no IP addresses). Set QUICKBOOKS_REDIRECT_URI to that ` +
+        `public HTTPS URL and re-run \`npm run auth\` (see "Production Setup" in the README).`
+      );
+    }
+  }
+
   private async startOAuthFlow(): Promise<void> {
-    // Runs in BOTH environments. Intuit rejects a bare localhost redirect_uri
-    // for production apps, so the authorize/exchange pair below uses the
-    // configured QUICKBOOKS_REDIRECT_URI (a publicly registered HTTPS URL for
-    // production) — the browser lands on the local listener either via a
-    // tunnel that forwards to it, or by rewriting the returned URL to
-    // http://localhost:8000/callback by hand.
-    //
-    // Note the production server whose STORED token has died does not reach
-    // here: authenticate() surfaces the actionable re-auth error instead,
-    // because a host-spawned stdio subprocess has nobody watching for a
-    // browser login (see the isAuthInvalidation branch there).
+    // A host-spawned server must not start a browser login it cannot finish
+    // (production by default; `npm run auth` opts in). Fail fast instead of
+    // binding a port and parking every later tool call.
+    if (!this.interactiveAuth) {
+      throw this.notConnectedError();
+    }
+    this.assertUsableRedirect();
+
     if (this.isAuthenticating) {
       return;
     }
 
     this.isAuthenticating = true;
     const port = 8000;
+    // Loopback by default: the listener receives the one-time authorization
+    // code, so it must not be reachable from the LAN. Browsers and tunnels
+    // (cloudflared/ngrok) reach 127.0.0.1 fine. Containers whose tunnel runs
+    // elsewhere can override with QUICKBOOKS_OAUTH_LISTEN_HOST (e.g. 0.0.0.0).
+    const listenHost = process.env.QUICKBOOKS_OAUTH_LISTEN_HOST?.trim() || '127.0.0.1';
+    const timeoutMs = QuickbooksClient.OAUTH_FLOW_TIMEOUT_MS;
 
     // Use the client's configured redirect URI (QUICKBOOKS_REDIRECT_URI,
     // defaulting to http://localhost:8000/callback). Authorize and exchange
@@ -277,13 +391,16 @@ export class QuickbooksClient {
       redirectUri: this.redirectUri,
     });
 
+    // All diagnostics go to STDERR: when this runs inside an MCP server,
+    // stdout is the JSON-RPC channel and any stray text corrupts it.
+    const log = (...args: unknown[]) => console.error('[auth-server]', ...args);
+
     return new Promise((resolve, reject) => {
       // Guard against duplicate /callback requests for the same authorization
-      // code. Browsers resolve `localhost` to both 127.0.0.1 and ::1, and the
-      // server binds dual-stack (`::`), so the redirect frequently lands twice.
-      // Exchanging a one-time auth code a second time trips Intuit's replay
-      // protection, which REVOKES the tokens issued by the first exchange
-      // (RFC 6749 §4.1.2). Only the first callback may exchange the code.
+      // code (e.g. a browser retrying the redirect). Exchanging a one-time
+      // auth code a second time trips Intuit's replay protection, which
+      // REVOKES the tokens issued by the first exchange (RFC 6749 §4.1.2).
+      // Only the first callback may exchange the code.
       let codeExchangeStarted = false;
 
       // Random per-run value, not guessable from the public repo. Bound to this
@@ -293,13 +410,28 @@ export class QuickbooksClient {
       // tokens written into our .env instead of ours.
       const expectedState = crypto.randomBytes(24).toString('hex');
 
+      // Settle exactly once: stop the watchdog, release the port, clear the
+      // in-progress flag, then resolve/reject.
+      let settled = false;
+      const finish = (error?: unknown) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(watchdog);
+        try { server.close(); } catch { /* already closed */ }
+        this.isAuthenticating = false;
+        if (error) reject(error);
+        else resolve();
+      };
+
       // Create temporary server for OAuth callback
       const server = http.createServer(async (req, res) => {
-        console.log(`[auth-server] ${req.method} ${req.url}`);
+        // Path only: the query string carries the one-time code and state.
+        const pathname = new URL(req.url ?? '/', 'http://localhost').pathname;
+        log(`${req.method} ${pathname}`);
 
         // Respond to anything that isn't /callback so diagnostic probes (curl,
-        // ngrok health checks, favicon requests, etc.) don't hang the server.
-        if (!req.url?.startsWith('/callback')) {
+        // tunnel health checks, favicon requests, etc.) don't hang the server.
+        if (!pathname.endsWith('/callback')) {
           res.writeHead(404, { 'Content-Type': 'text/plain' });
           res.end('Not Found. Waiting for QuickBooks OAuth callback at /callback');
           return;
@@ -309,9 +441,9 @@ export class QuickbooksClient {
         // request, before touching codeExchangeStarted, so a spoofed/scanner
         // hit can't consume the one-shot exchange lock and lock out the real
         // callback that follows it.
-        const incomingState = new URL(req.url, `http://localhost:${port}`).searchParams.get('state');
+        const incomingState = new URL(req.url ?? '/', 'http://localhost').searchParams.get('state');
         if (incomingState !== expectedState) {
-          console.log(`[auth-server] Rejected callback with mismatched state (got: ${incomingState ?? 'none'})`);
+          log('Rejected callback with missing or mismatched state');
           res.writeHead(400, { 'Content-Type': 'text/plain' });
           res.end('Invalid or missing state parameter.');
           return;
@@ -328,84 +460,85 @@ export class QuickbooksClient {
         }
         codeExchangeStarted = true;
 
-        {
-          try {
-            const response = await flowClient.createToken(req.url);
-            const tokens = response.token;
+        try {
+          const response = await flowClient.createToken(req.url!);
+          const tokens = response.token;
 
-            // Save tokens
-            this.refreshToken = tokens.refresh_token;
-            this.realmId = tokens.realmId;
-            this.saveTokensToEnv();
+          // Save tokens
+          this.refreshToken = tokens.refresh_token;
+          this.realmId = tokens.realmId;
+          this.saveTokensToEnv();
 
-            // Send success response
-            res.writeHead(200, { 'Content-Type': 'text/html' });
-            res.end(`
-              <html>
-                <body style="
-                  display: flex;
-                  flex-direction: column;
-                  justify-content: center;
-                  align-items: center;
-                  height: 100vh;
-                  margin: 0;
-                  font-family: Arial, sans-serif;
-                  background-color: #f5f5f5;
-                ">
-                  <h2 style="color: #2E8B57;">✓ Successfully connected to QuickBooks!</h2>
-                  <p>You can close this window now.</p>
-                </body>
-              </html>
-            `);
+          // Send success response
+          res.writeHead(200, { 'Content-Type': 'text/html' });
+          res.end(`
+            <html>
+              <body style="
+                display: flex;
+                flex-direction: column;
+                justify-content: center;
+                align-items: center;
+                height: 100vh;
+                margin: 0;
+                font-family: Arial, sans-serif;
+                background-color: #f5f5f5;
+              ">
+                <h2 style="color: #2E8B57;">✓ Successfully connected to QuickBooks!</h2>
+                <p>You can close this window now.</p>
+              </body>
+            </html>
+          `);
 
-            // Close server after a short delay
-            setTimeout(() => {
-              server.close();
-              this.isAuthenticating = false;
-              resolve();
-            }, 1000);
-          } catch (error) {
-            console.error('Error during token creation:', error);
-            res.writeHead(500, { 'Content-Type': 'text/html' });
-            res.end(`
-              <html>
-                <body style="
-                  display: flex;
-                  flex-direction: column;
-                  justify-content: center;
-                  align-items: center;
-                  height: 100vh;
-                  margin: 0;
-                  font-family: Arial, sans-serif;
-                  background-color: #fff0f0;
-                ">
-                  <h2 style="color: #d32f2f;">Error connecting to QuickBooks</h2>
-                  <p>Please check the console for more details.</p>
-                </body>
-              </html>
-            `);
-            this.isAuthenticating = false;
-            reject(error);
-          }
+          // Close server after a short delay so the response flushes.
+          setTimeout(() => finish(), 1000);
+        } catch (error) {
+          log('Token exchange failed:', error instanceof Error ? error.message : String(error));
+          res.writeHead(500, { 'Content-Type': 'text/html' });
+          res.end(`
+            <html>
+              <body style="
+                display: flex;
+                flex-direction: column;
+                justify-content: center;
+                align-items: center;
+                height: 100vh;
+                margin: 0;
+                font-family: Arial, sans-serif;
+                background-color: #fff0f0;
+              ">
+                <h2 style="color: #d32f2f;">Error connecting to QuickBooks</h2>
+                <p>Please check the console for more details.</p>
+              </body>
+            </html>
+          `);
+          // Release the port so a retry does not hit EADDRINUSE.
+          finish(error);
         }
       });
 
-      // Start server — bind to all interfaces (IPv4 + IPv6) so ngrok can reach it
-      // regardless of whether it resolves `localhost` to 127.0.0.1 or ::1
-      server.listen(port, '::', async () => {
-        const addr = server.address();
-        console.log(`[auth-server] Listening on ${typeof addr === 'string' ? addr : `${addr?.address}:${addr?.port}`} (family: ${typeof addr === 'object' ? addr?.family : 'n/a'})`);
+      // Watchdog: never wait forever for a browser that may not exist.
+      const watchdog = setTimeout(() => {
+        const minutes = Math.max(1, Math.round(timeoutMs / 60000));
+        finish(new Error(
+          `Timed out after ${timeoutMs < 60000 ? `${timeoutMs} ms` : `${minutes} minute(s)`} waiting for ` +
+          `the QuickBooks OAuth callback on http://${listenHost}:${port}/callback. Re-run ` +
+          '`npm run auth` and complete the browser login.'
+        ));
+      }, timeoutMs);
+      watchdog.unref?.();
 
-        // Generate authorization URL with proper type assertion
+      server.listen(port, listenHost, async () => {
+        const addr = server.address();
+        log(`Listening on ${typeof addr === 'string' ? addr : `${addr?.address}:${addr?.port}`}`);
+
         const authUri = flowClient.authorizeUri({
           scope: [OAuthClient.scopes.Accounting as string],
           state: expectedState
         }).toString();
 
-        console.log('\n=== QuickBooks Authorization ===');
-        console.log('Open this URL in a browser to authorize:\n');
-        console.log(authUri);
-        console.log('\nWaiting for callback...\n');
+        log('\n=== QuickBooks Authorization ===\nOpen this URL in a browser to authorize:\n');
+        log(authUri);
+        log('\nWaiting for callback...\n');
 
         // Attempt to open the browser automatically; ignore failures on headless systems
         try {
@@ -415,11 +548,10 @@ export class QuickbooksClient {
         }
       });
 
-      // Handle server errors
+      // Handle server errors (e.g. EADDRINUSE)
       server.on('error', (error) => {
-        console.error('Server error:', error);
-        this.isAuthenticating = false;
-        reject(error);
+        log('Server error:', error instanceof Error ? error.message : String(error));
+        finish(error);
       });
     });
   }
@@ -535,8 +667,11 @@ export class QuickbooksClient {
           }
           const latest = this.readPersistedRefreshToken();
           if (latest && latest !== this.refreshToken) {
-            this.refreshToken = latest;
+            // Adopt the disk token only AFTER it proves out: if the retry
+            // fails (transiently or otherwise) the live in-memory token must
+            // not have been replaced by a possibly-stale disk value.
             token = await this.performRefresh(latest);
+            this.refreshToken = latest;
           } else {
             throw firstErr;
           }
@@ -617,6 +752,12 @@ export class QuickbooksClient {
             await this.refreshAccessToken();
           } catch (error) {
             const message = error instanceof Error ? error.message : String(error);
+            // Wrong/rotated client ID or secret (HTTP 401 invalid_client): no
+            // amount of re-authorizing fixes it, and the refresh token was
+            // never evaluated — keep it and say what is actually wrong.
+            if (this.isClientCredentialError(error)) {
+              throw this.clientCredentialError(message);
+            }
             // A transient failure (Intuit 5xx/429, network blip) says nothing
             // about token validity. In BOTH environments, rethrow it as-is so
             // the caller sees a retryable error and the preserved in-memory

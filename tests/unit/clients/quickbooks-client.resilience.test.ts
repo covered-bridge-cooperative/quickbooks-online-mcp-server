@@ -4,8 +4,10 @@
  * Covers two failure modes behind a production outage:
  *
  * 1. Multi-process refresh-token rotation race. A host may spawn this server
- *    more than once against the same .env (Claude Desktop + Claude Code), and
- *    Intuit invalidates the previous refresh token on every rotation. The
+ *    more than once against the same .env (Claude Desktop + Claude Code).
+ *    Intuit rotates the refresh token VALUE at most once per 24h, and the
+ *    superseded value expires immediately — so the race only bites across a
+ *    rotation boundary, but there it is real. The
  *    client refreshes with its in-memory token first and only consults .env
  *    AFTER that token is rejected, retrying once with a sibling's freshly
  *    persisted token — so a valid in-memory token (including one just rotated
@@ -239,12 +241,17 @@ describe('production dead-token handling', () => {
     expect(openMock).not.toHaveBeenCalled();
   });
 
-  it('treats a 401 as a dead token', async () => {
-    const client = makeClient({ environment: 'production', refreshToken: 'revoked' });
-    fsReadFileSync.mockReturnValue(envWithToken('revoked'));
+  it('treats a 401 as invalid client credentials, not a dead token (keeps the token)', async () => {
+    // HTTP 401 from the token endpoint is invalid_client: the app's ID/secret
+    // were rejected. Telling the operator to re-authorize would be wrong.
+    const client = makeClient({ environment: 'production', refreshToken: 'live' });
+    fsReadFileSync.mockReturnValue(envWithToken('live'));
     refreshDispatch.mockRejectedValue(deadTokenError(401));
 
-    await expect(client.authenticate()).rejects.toThrow(/cannot be renewed automatically in production/);
+    const msg = await messageOf(client.authenticate());
+    expect(msg).toMatch(/client credentials/);
+    expect(msg).not.toMatch(/cannot be renewed automatically in production/);
+    expect(tokenOf(client)).toBe('live');
   });
 
   it('treats an explicit invalid_grant error_description as a dead token', async () => {
@@ -260,28 +267,18 @@ describe('production dead-token handling', () => {
     await expect(client.authenticate()).rejects.toThrow(/cannot be renewed automatically in production/);
   });
 
-  it('starts the interactive flow instead of failing fast when a production server starts with no refresh token', async () => {
-    // This is the `npm run auth` cutover case. Production now honors
-    // QUICKBOOKS_REDIRECT_URI, so the handshake is completable and a missing
-    // token must begin the flow. The fail-fast error above still applies to a
-    // *dead stored* token, which is the case it was written for.
+  it('fails fast with an actionable error (no browser flow) when a spawned production server has no refresh token', async () => {
+    // A host-spawned stdio server cannot complete a browser login. Starting the
+    // flow there used to bind :8000 and park every later tool call; now only
+    // `npm run auth` (enableInteractiveAuth) may start it.
     const client = makeClient({ environment: 'production', refreshToken: '' });
     (client as unknown as { refreshToken?: string }).refreshToken = undefined;
 
-    // Never await the flow itself: with no browser callback coming it parks.
-    // Race a short timer to observe that it parked rather than threw.
-    const outcome = await Promise.race([
-      client.authenticate().then(
-        () => 'resolved',
-        (e: Error) => `threw: ${e.message}`
-      ),
-      new Promise<string>((resolve) =>
-        setTimeout(() => resolve('parked-waiting-for-callback'), 300)
-      ),
-    ]);
-
-    expect(outcome).toBe('parked-waiting-for-callback');
-    expect(serverCreated).toBe(true);
+    const msg = await messageOf(client.authenticate());
+    expect(msg).toMatch(/not connected yet/);
+    expect(msg).toMatch(/npm run auth/);
+    expect(serverCreated).toBe(false);
+    expect(openMock).not.toHaveBeenCalled();
   });
 
   it('does NOT report reauth for a transient error in production, and preserves the token', async () => {
