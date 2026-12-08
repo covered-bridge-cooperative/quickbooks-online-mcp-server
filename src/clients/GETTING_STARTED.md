@@ -11,10 +11,12 @@ QUICKBOOKS_CLIENT_ID=your_client_id
 QUICKBOOKS_CLIENT_SECRET=your_client_secret
 QUICKBOOKS_ENVIRONMENT=production # or sandbox
 
-# Optional: restrict which tool categories are registered (default: all enabled)
-# QUICKBOOKS_DISABLE_WRITE=true    # suppress create_* tools
-# QUICKBOOKS_DISABLE_UPDATE=true   # suppress update_* tools
-# QUICKBOOKS_DISABLE_DELETE=true   # suppress delete_* tools
+# Write posture — READ-ONLY BY DEFAULT (fail closed). A category is enabled ONLY
+# when its flag is explicitly false/0/no/off. Unset, empty or unrecognised values
+# (including typos) keep it disabled. The resolved posture is logged to stderr.
+# QUICKBOOKS_DISABLE_WRITE=false   # enable create_* tools
+# QUICKBOOKS_DISABLE_UPDATE=false  # enable update_* tools
+# QUICKBOOKS_DISABLE_DELETE=false  # enable delete_* tools
 ```
 
 3. Get your Client ID and Client Secret:

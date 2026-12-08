@@ -67,10 +67,12 @@ QUICKBOOKS_ENVIRONMENT=sandbox
 QUICKBOOKS_REFRESH_TOKEN=your_refresh_token
 QUICKBOOKS_REALM_ID=your_realm_id
 
-# Optional: restrict which tool categories are registered (default: all enabled)
-# QUICKBOOKS_DISABLE_WRITE=true    # suppress create_* tools
-# QUICKBOOKS_DISABLE_UPDATE=true   # suppress update_* tools
-# QUICKBOOKS_DISABLE_DELETE=true   # suppress delete_* tools
+# Write posture — READ-ONLY BY DEFAULT (fail closed). A category is enabled ONLY
+# when its flag is explicitly false/0/no/off. Unset, empty or unrecognised values
+# (including typos) keep it disabled. The resolved posture is logged to stderr.
+# QUICKBOOKS_DISABLE_WRITE=false   # enable create_* tools
+# QUICKBOOKS_DISABLE_UPDATE=false  # enable update_* tools
+# QUICKBOOKS_DISABLE_DELETE=false  # enable delete_* tools
 ```
 
 `.env` is gitignored so your real credentials stay local.
@@ -93,16 +95,16 @@ Add to your Claude Code MCP configuration:
         "QUICKBOOKS_REFRESH_TOKEN": "your_refresh_token",
         "QUICKBOOKS_REALM_ID": "your_realm_id",
         "QUICKBOOKS_ENVIRONMENT": "sandbox",
-        "QUICKBOOKS_DISABLE_WRITE": "false",
-        "QUICKBOOKS_DISABLE_UPDATE": "false",
-        "QUICKBOOKS_DISABLE_DELETE": "false"
+        "QUICKBOOKS_DISABLE_WRITE": "true",
+        "QUICKBOOKS_DISABLE_UPDATE": "true",
+        "QUICKBOOKS_DISABLE_DELETE": "true"
       }
     }
   }
 }
 ```
 
-Set any of the `DISABLE_*` flags to `"true"` to prevent that category of tools from being registered. Read tools (`get_*`, `search_*`) are always available.
+Mutating tools are **disabled by default** (fail closed): a category is registered only when its `DISABLE_*` flag is explicitly `"false"` (or `0`/`no`/`off`). A missing, empty or mistyped flag keeps it disabled, and the server logs the resolved posture to stderr at startup. Read tools (`get_*`, `search_*`) are always available. Note that values in the server's own `.env` take precedence over this `env` block (the server loads `.env` with `override: true`).
 
 ---
 
@@ -389,13 +391,15 @@ If you only want to read your own company's data, you still need to set up an ap
 
 The Intuit Developer Portal **rejects `http://localhost` redirect URIs in production mode** — every contributor hits this. Three known workarounds:
 
-1. **ngrok / cloudflared tunnel (most common):** run `ngrok http 8000`, then on your Intuit app go to **Settings → Redirect URIs → Production** and add the generated `https://<id>.ngrok-free.app/callback` URL. Use that URL for the OAuth handshake, then revert to localhost afterwards.
+1. **ngrok / cloudflared tunnel (most common):** run `ngrok http 127.0.0.1:8000` (the callback listener binds loopback only), then on your Intuit app go to **Settings → Redirect URIs → Production** and add the generated `https://<id>.ngrok-free.app/callback` URL. Use that URL for the OAuth handshake, then revert to localhost afterwards.
 2. **Deploy a small public callback handler** (e.g., on a VPS or serverless function) that captures the auth code and hands it back to your local setup. More involved; only needed if you can't use a tunnel.
 3. **Manual rewrite — no public host at all:** register any URI you can own (Intuit's own OAuth Playground redirect URL works), let Intuit send the browser there with `?code=…`, then edit the address bar to `http://localhost:8000/callback?code=…` and load it. The local listener completes the exchange against the registered `redirect_uri`.
 
-Production redirect URIs are registered on a **separate tab** from sandbox ones, and must be `https` — Intuit does not allow IP addresses as redirect hosts. The interactive flow honors `QUICKBOOKS_REDIRECT_URI` (set it to the public URL you registered), so `npm run auth` completes against a live company.
+Production redirect URIs are registered on a **separate tab** from sandbox ones, and must be `https` — Intuit does not allow IP addresses as redirect hosts. The interactive flow honors `QUICKBOOKS_REDIRECT_URI` (set it to the public URL you registered), so `npm run auth` completes against a live company; it refuses an `http`, `localhost` or IP redirect in production up front with an explicit message.
 
-After completing the production OAuth handshake, the refresh token is what matters — once it's in `.env`, you no longer need the public redirect URL for day-to-day use. Refresh tokens auto-rotate; the server persists the new token on each refresh. If a *stored* production token later dies, the server surfaces an actionable re-auth error rather than trying to open a browser nobody is watching — re-run `npm run auth` after updating `QUICKBOOKS_REDIRECT_URI`.
+**Only `npm run auth` starts the browser login in production.** A production server spawned by an MCP client (Claude Code, Hermes, Claude Desktop) with no stored refresh token or realm ID returns an actionable "not connected yet" error immediately instead of binding a port and waiting for a browser nobody is watching. The callback listener binds `127.0.0.1` (override with `QUICKBOOKS_OAUTH_LISTEN_HOST` only for containers), logs to stderr without the code or state, and gives up after 10 minutes.
+
+After completing the production OAuth handshake, the refresh token is what matters — once it's in `.env`, you no longer need the public redirect URL for day-to-day use. Intuit rotates the refresh token's value at most once every 24 hours (the previous value stops working immediately) and the server persists it whenever it changes. Refresh tokens also expire after 100 days without use and have a five-year hard limit, after which `npm run auth` must be run again. An HTTP 401 while refreshing means the app's client ID/secret were rejected — fix those rather than re-authorizing. If a *stored* production token later dies, the server surfaces an actionable re-auth error rather than trying to open a browser nobody is watching — re-run `npm run auth` after updating `QUICKBOOKS_REDIRECT_URI`.
 
 ### Once you have tokens
 
@@ -484,12 +488,12 @@ Contributions are welcome! Please feel free to submit a Pull Request.
 
 All tool names must follow the `{verb}_{entity}` convention using underscores. The verb prefix determines CRUD Restriction Mode behaviour:
 
-| Prefix | Category | Suppressed by |
+| Prefix | Category | Registered only when |
 |--------|----------|---------------|
-| `create_` | WRITE | `QUICKBOOKS_DISABLE_WRITE=true` |
-| `update_` | UPDATE | `QUICKBOOKS_DISABLE_UPDATE=true` |
-| `delete_` | DELETE | `QUICKBOOKS_DISABLE_DELETE=true` |
-| `get_`, `search_`, `read_` | READ | never |
+| `create_` | WRITE | `QUICKBOOKS_DISABLE_WRITE=false` |
+| `update_` | UPDATE | `QUICKBOOKS_DISABLE_UPDATE=false` |
+| `delete_` | DELETE | `QUICKBOOKS_DISABLE_DELETE=false` |
+| `get_`, `search_`, `read_` | READ | always |
 
 New tools that do not follow this convention will not be correctly categorised and may appear or be suppressed unexpectedly.
 
